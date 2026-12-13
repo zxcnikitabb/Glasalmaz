@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ASCII Human Eye — Generative Canvas</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #050505;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+      cursor: crosshair;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="eyeCanvas"></canvas>
+
+  <script>
+    /**
+     * ============================================================================
+     * PROCEDURAL ASCII HUMAN EYE RENDERER
+     * Строгий набор символов: ) ( ; : / - . , ? ! ’ @ “ & и пробел
+     * ============================================================================
+     */
+
+    const canvas = document.getElementById('eyeCanvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    // Строго заданные символы, отсортированные по визуальной плотности (от светлого к темному)
+    // Пробел обрабатывается отдельно для абсолютной пустоты за пределами контура
+    const CHAR_RAMP = ['.', ',', '-', '’', '“', '!', ')', '(', '/', ':', ';', '?', '@', '&'];
+    const RAMP_LEN = CHAR_RAMP.length;
+
+    // Параметры сетки рендеринга
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let cellW = 7;
+    let cellH = 12;
+    let cols = 0;
+    let rows = 0;
+    let eyeRadius = 200;
+
+    // Состояние взгляда и физики (в нормализованных координатах относительно радиуса глаза)
+    const state = {
+      mouseX: 0,
+      mouseY: 0,
+      prevMouseX: 0,
+      prevMouseY: 0,
+      mouseSpeed: 0,
+
+      // Текущий и целевой вектор взгляда
+      gazeX: 0,
+      gazeY: 0,
+      targetGazeX: 0,
+      targetGazeY: 0,
+
+      // Саккады (быстрые непроизвольные микродвижения)
+      saccadeX: 0,
+      saccadeY: 0,
+      targetSaccadeX: 0,
+      targetSaccadeY: 0,
+      nextSaccadeTime: 0,
+
+      // Зрачок
+      pupilRadius: 0.145,
+      targetPupilRadius: 0.145,
+
+      // Моргание (0 = открыт, 1 = полностью закрыт)
+      blinkProgress: 0,
+      isBlinking: false,
+      blinkPhase: 0, // 0: idle, 1: closing, 2: opening
+      nextBlinkTime: 2500,
+
+      // Палитра радужки (можно переключать двойным кликом: 0 - ледяной голубой, 1 - янтарный, 2 - орехово-карий)
+      irisTheme: 0
+    };
+
+    const IRIS_THEMES = [
+      {
+        // Ледяной голубой / стальной
+        outer: [26, 62, 92],
+        mid: [72, 138, 178],
+        inner: [165, 205, 222],
+        collarette: [195, 168, 118]
+      },
+      {
+        // Глубокий янтарный
+        outer: [58, 28, 8],
+        mid: [168, 92, 22],
+        inner: [228, 158, 48],
+        collarette: [245, 195, 95]
+      },
+      {
+        // Насыщенный карий
+        outer: [32, 16, 8],
+        mid: [88, 46, 20],
+        inner: [138, 82, 38],
+        collarette: [168, 112, 58]
+      }
+    ];
+
+    /**
+     * Быстрый детерминированный 2D хэш и Value Noise для волокон радужки и капилляров
+     */
+    function hash2(x, y) {
+      const h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return h - Math.floor(h);
+    }
+
+    function valueNoise(x, y) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const fx = x - ix;
+      const fy = y - iy;
+
+      // Кубическая интерполяция Эрмита
+      const ux = fx * fx * (3.0 - 2.0 * fx);
+      const uy = fy * fy * (3.0 - 2.0 * fy);
+
+      const a = hash2(ix, iy);
+      const b = hash2(ix + 1, iy);
+      const c = hash2(ix, iy + 1);
+      const d = hash2(ix + 1, iy + 1);
+
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function fbm(x, y, octaves = 3) {
+      let val = 0;
+      let amp = 0.5;
+      let freq = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        val += amp * valueNoise(x * freq, y * freq);
+        freq *= 2.05;
+        amp *= 0.5;
+      }
+      return val;
+    }
+
+    /**
+     * Адаптивная настройка размеров Canvas и сетки символов
+     */
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Масштабируем размер шрифта в зависимости от размера экрана для сохранения 60 FPS и детализации
+      const minDim = Math.min(width, height);
+      const fontSize = Math.max(8, Math.min(13, Math.floor(minDim / 68)));
+
+      ctx.font = `600 ${fontSize}px "Courier New", Courier, monospace`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+
+      // Вычисляем точный шаг моноширинной сетки
+      const metrics = ctx.measureText('@');
+      cellW = Math.max(5.5, metrics.width * 0.96);
+      cellH = fontSize * 1.08;
+
+      cols = Math.ceil(width / cellW);
+      rows = Math.ceil(height / cellH);
+
+      // Базовый радиус глазной щели по горизонтали
+      eyeRadius = Math.min(width * 0.43, height * 0.62);
+    }
+
+    /**
+     * Обработка ввода пользователя
+     */
+    window.addEventListener('resize', resize);
+
+    window.addEventListener('mousemove', (e) => {
+      const nx = (e.clientX - width * 0.5) / (width * 0.5);
+      const ny = (e.clientY - height * 0.5) / (height * 0.5);
+      state.mouseX = Math.max(-1, Math.min(1, nx));
+      state.mouseY = Math.max(-1, Math.min(1, ny));
+    });
+
+    window.addEventListener('touchmove', (e) => {
+      if (e.touches.length > 0) {
+        const t = e.touches[0];
+        const nx = (t.clientX - width * 0.5) / (width * 0.5);
+        const ny = (t.clientY - height * 0.5) / (height * 0.5);
+        state.mouseX = Math.max(-1, Math.min(1, nx));
+        state.mouseY = Math.max(-1, Math.min(1, ny));
+      }
+    }, { passive: true });
+
+    // Клик вызывает естественное моргание
+    window.addEventListener('mousedown', () => {
+      triggerBlink();
+    });
+
+    // Двойной клик меняет оттенок радужки (ледяной голубой / янтарный / карий)
+    window.addEventListener('dblclick', () => {
+      state.irisTheme = (state.irisTheme + 1) % IRIS_THEMES.length;
+    });
+
+    function triggerBlink() {
+      if (!state.isBlinking) {
+        state.isBlinking = true;
+        state.blinkPhase = 1; // фаза закрытия
+      }
+    }
+
+    /**
+     * Вычисление границ верхнего и нижнего века для заданной координаты X ∈ [-1, 1]
+     * Возвращает { upper, lower, openness }
+     */
+    function getEyelidBounds(nx, blinkFactor) {
+      // Анатомическая миндалевидная форма глазной щели:
+      // Внутренний уголок (слезное мясцо) слева (nx = -1), внешний уголок справа (nx = 1)
+      const clampedX = Math.max(-1, Math.min(1, nx));
+      const arch = Math.cos(clampedX * Math.PI * 0.5);
+      // Легкая асимметрия: верхнее веко имеет пик чуть медиальнее, нижнее — чуть латеральнее
+      const upperSkew = 1.0 - 0.14 * clampedX;
+      const lowerSkew = 1.0 + 0.12 * clampedX;
+
+      // Максимальное раскрытие век (в долях от eyeRadius)
+      const openUpper = -0.46 * Math.pow(arch, 0.82) * upperSkew;
+      const openLower = 0.41 * Math.pow(arch, 0.92) * lowerSkew;
+
+      // Линия смыкания век при моргании (чуть ниже центра глаза)
+      const closedLine = 0.06 * Math.pow(arch, 0.9);
+
+      // Верхнее веко движется значительно быстрее и глубже нижнего
+      const upper = openUpper + (closedLine - openUpper) * blinkFactor;
+      const lower = openLower + (closedLine - openLower) * (blinkFactor * 0.85);
+
+      return { upper, lower };
+    }
+
+    /**
+     * Обновление физики, саккад, моргания и зрачка
+     */
+    function updatePhysics(time, dt) {
+      // 1. Скорость движения мыши (для реакции зрачка)
+      const dx = state.mouseX - state.prevMouseX;
+      const dy = state.mouseY - state.prevMouseY;
+      const instantSpeed = Math.hypot(dx, dy) / Math.max(dt, 0.001);
+      state.mouseSpeed += (instantSpeed - state.mouseSpeed) * 0.12;
+      state.prevMouseX = state.mouseX;
+      state.prevMouseY = state.mouseY;
+
+      // 2. Саккады (быстрые микроскачки фиксации взгляда)
+      if (time >= state.nextSaccadeTime) {
+        const amp = 0.022;
+        state.targetSaccadeX = (Math.random() - 0.5) * amp;
+        state.targetSaccadeY = (Math.random() - 0.5) * amp * 0.7;
+        // Следующая саккада через 250–1400 мс
+        state.nextSaccadeTime = time + 250 + Math.random() * 1150;
+      }
+      // Высокочастотный микротремор (физиологический нистагм)
+      const tremorX = Math.sin(time * 0.047) * 0.0022;
+      const tremorY = Math.cos(time * 0.053) * 0.0022;
+
+      state.saccadeX += (state.targetSaccadeX - state.saccadeX) * 0.35;
+      state.saccadeY += (state.targetSaccadeY - state.saccadeY) * 0.35;
+
+      // 3. Ограничение взгляда анатомическими пределами глазной щели
+      const maxX = 0.36;
+      const maxY = 0.21;
+      state.targetGazeX = state.mouseX * maxX + state.saccadeX + tremorX;
+      state.targetGazeY = state.mouseY * maxY + state.saccadeY + tremorY;
+
+      // Плавная инерция глазного яблока (lerp)
+      const lerpFactor = 1 - Math.exp(-dt * 11.5);
+      state.gazeX += (state.targetGazeX - state.gazeX) * lerpFactor;
+      state.gazeY += (state.targetGazeY - state.gazeY) * lerpFactor;
+
+      // 4. Пульсация зрачка (гиппус / дыхание + расширение при резком движении)
+      const breath = Math.sin(time * 0.0018) * 0.012 + Math.sin(time * 0.0043) * 0.005;
+      const arousal = Math.min(0.035, state.mouseSpeed * 0.014);
+      state.targetPupilRadius = 0.142 + breath + arousal;
+      state.pupilRadius += (state.targetPupilRadius - state.pupilRadius) * 0.08;
+
+      // 5. Моргание (раз в 3–7 секунд + по клику)
+      if (!state.isBlinking && time >= state.nextBlinkTime) {
+        triggerBlink();
+        state.nextBlinkTime = time + 3000 + Math.random() * 4000;
+      }
+
+      if (state.isBlinking) {
+        if (state.blinkPhase === 1) {
+          // Быстрое закрытие (~75 мс)
+          state.blinkProgress += dt * 13.5;
+          if (state.blinkProgress >= 1) {
+            state.blinkProgress = 1;
+            state.blinkPhase = 2;
+          }
+        } else if (state.blinkPhase === 2) {
+          // Более плавное открытие (~140 мс)
+          state.blinkProgress -= dt * 7.2;
+          if (state.blinkProgress <= 0) {
+            state.blinkProgress = 0;
+            state.blinkPhase = 0;
+            state.isBlinking = false;
+          }
+        }
+      }
+    }
+
+    /**
+     * Главный цикл рендеринга ASCII-сетки
+     */
+    function render(time) {
+      const now = performance.now();
+      const dt = Math.min(0.05, (now - (render.lastTime || now)) / 1000);
+      render.lastTime = now;
+
+      updatePhysics(now, dt);
+
+      // Очищаем фон глубоким черным (#050505)
+      ctx.fillStyle = '#050505';
+      ctx.fillRect(0, 0, width, height);
+
+      const centerX = width * 0.5;
+      const centerY = height * 0.5;
+
+      // Пульсация сосудов в такт спокойному сердцебиению (~68 уд/мин)
+      const heartPhase = (now * 0.00113) % 1.0;
+      const beat1 = Math.exp(-Math.pow((heartPhase - 0.15) * 14, 2));
+      const beat2 = 0.55 * Math.exp(-Math.pow((heartPhase - 0.34) * 16, 2));
+      const pulse = beat1 + beat2; // от 0 до ~1.05
+
+      // Текущая тема радужки
+      const theme = IRIS_THEMES[state.irisTheme];
+
+      // Параметры сферического сжатия радужки при повороте взгляда
+      const gazeMag = Math.hypot(state.gazeX, state.gazeY);
+      const gazeAngle = Math.atan2(state.gazeY, state.gazeX);
+      const cosG = Math.cos(gazeAngle);
+      const sinG = Math.sin(gazeAngle);
+      // Перспективное сжатие вдоль оси смещения взгляда (имитация кривизны сферы)
+      const foreshorten = 1.0 / Math.max(0.76, Math.cos(gazeMag * 1.15));
+
+      const irisBaseRadius = 0.395;
+      const pupilR = state.pupilRadius;
+
+      // Позиция главного светового блика на влажной роговице (почти фиксирована относительно источника света,
+      // но слегка смещается за счет выпуклости роговицы)
+      const catchlightX = state.gazeX * 0.82 - 0.135;
+      const catchlightY = state.gazeY * 0.82 - 0.125;
+
+      // Вторичный мягкий рефлекс на противоположной стороне
+      const subReflectX = state.gazeX * 0.85 + 0.12;
+      const subReflectY = state.gazeY * 0.85 + 0.13;
+
+      // Проход по каждой ячейке сетки
+      for (let row = 0; row < rows; row++) {
+        const py = (row + 0.5) * cellH;
+        const ny = (py - centerY) / eyeRadius;
+
+        // Быстрая вертикальная отсечка вне зоны глаза и ресниц
+        if (ny < -0.78 || ny > 0.72) continue;
+
+        for (let col = 0; col < cols; col++) {
+          const px = (col + 0.5) * cellW;
+          const nx = (px - centerX) / eyeRadius;
+
+          // Быстрая горизонтальная отсечка
+          if (nx < -1.12 || nx > 1.12) continue;
+
+          const { upper, lower } = getEyelidBounds(nx, state.blinkProgress);
+
+          // Проверка: находится ли точка внутри глазной щели или принадлежит векам/ресницам
+          const insidePalpebral = (nx >= -1.0 && nx <= 1.0 && ny >= upper && ny <= lower);
+
+          let r = 0, g = 0, b = 0;
+          let luminance = 0; // 0 = пусто/очень светло, 1 = максимально плотный темный символ
+          let customChar = null;
+
+          if (insidePalpebral) {
+            // =================================================================
+            // 1. ВНУТРИ ГЛАЗНОЙ ЩЕЛИ (СКЛЕРА, РАДУЖКА, ЗРАЧОК, БЛИК)
+            // =================================================================
+
+            // Сферическое затенение всего глазного яблока (объем шара)
+            const sphereDist2 = nx * nx * 0.72 + ny * ny * 1.45;
+            const sphereShading = Math.max(0.28, 1.0 - sphereDist2 * 0.52);
+
+            // Тень от верхнего века и ресниц на глазном яблоке
+            const distFromUpper = ny - upper;
+            const upperShadow = distFromUpper < 0.16
+              ? 0.42 + 0.58 * Math.pow(Math.max(0, distFromUpper / 0.16), 0.65)
+              : 1.0;
+
+            // Легкая тень от нижнего века
+            const distFromLower = lower - ny;
+            const lowerShadow = distFromLower < 0.08
+              ? 0.72 + 0.28 * (distFromLower / 0.08)
+              : 1.0;
+
+            const envLight = sphereShading * upperShadow * lowerShadow;
+
+            // Вектор от центра радужки с учетом перспективного овала
+            const dxIris = nx - state.gazeX;
+            const dyIris = ny - state.gazeY;
+
+            // Поворачиваем в систему координат взгляда, сжимаем вдоль оси взгляда
+            const rotX = dxIris * cosG + dyIris * sinG;
+            const rotY = -dxIris * sinG + dyIris * cosG;
+            const ellipDist = Math.hypot(rotX * foreshorten, rotY);
+
+            // Слезное мясцо (розоватый внутренний уголок слева, nx < -0.84)
+            const caruncleFactor = nx < -0.80 ? Math.min(1, (-0.80 - nx) / 0.20) : 0;
+
+            if (ellipDist < irisBaseRadius * 1.03 && caruncleFactor < 0.65) {
+              // ---------------------------------------------------------------
+              // РАДУЖКА И ЗРАЧОК
+              // ---------------------------------------------------------------
+              const normIrisR = ellipDist / irisBaseRadius; // 0 в центре, 1 на границе лимба
+              const angle = Math.atan2(rotY, rotX * foreshorten);
+
+              if (normIrisR < pupilR / irisBaseRadius) {
+                // ГЛУБОКИЙ ЧЕРНЫЙ ЗРАЧОК
+                r = 6;
+                g = 6;
+                b = 8;
+                luminance = 0.96; // Тяжелые символы (@, &)
+              } else {
+                // ТЕКСТУРА РАДУЖКИ (радиальные волокна + крипты + лимб)
+                const pupilEdge = pupilR / irisBaseRadius;
+                const tIris = (normIrisR - pupilEdge) / (1.0 - pupilEdge);
+
+                // Радиальные волокна стромы (высокая частота по углу, низкая по радиусу)
+                const fiber1 = fbm(Math.cos(angle) * 14 + normIrisR * 3, Math.sin(angle) * 14 + normIrisR * 3, 3);
+                const fiber2 = valueNoise(angle * 28.0, normIrisR * 10.0);
+                const wave = Math.sin(angle * 36.0 + fiber1 * 5.0) * 0.5 + 0.5;
+
+                // Концентрические контракционные бороздки ближе к краю
+                const furrows = Math.sin(normIrisR * 48.0 + fiber1 * 2.5) * 0.5 + 0.5;
+
+                // Воротничок (collarette) — зубчатое кольцо вокруг зрачка
+                const collarettePos = 0.28 + (fiber1 - 0.5) * 0.12;
+                const collaretteMask = Math.exp(-Math.pow((tIris - collarettePos) * 7.5, 2));
+
+                // Темное лимбальное кольцо по внешнему краю радужки
+                const limbusMask = Math.pow(Math.max(0, (tIris - 0.74) / 0.26), 1.8);
+                // Мягкое размытие границы склера-радужка
+                const edgeAlpha = normIrisR > 0.96 ? Math.max(0, 1.0 - (normIrisR - 0.96) / 0.07) : 1.0;
+
+                // Смешивание базовых цветов радужки
+                const fiberIntensity = fiber1 * 0.55 + fiber2 * 0.25 + wave * 0.2;
+                let ir = theme.mid[0] * (0.65 + fiberIntensity * 0.85);
+                let ig = theme.mid[1] * (0.65 + fiberIntensity * 0.85);
+                let ib = theme.mid[2] * (0.65 + fiberIntensity * 0.85);
+
+                // Осветление у зрачка и на воротничке
+                const innerGlow = Math.max(0, 1.0 - tIris * 2.2) * 0.5 + collaretteMask * 0.65;
+                ir += (theme.collarette[0] - ir) * innerGlow;
+                ig += (theme.collarette[1] - ig) * innerGlow;
+                ib += (theme.collarette[2] - ib) * innerGlow;
+
+                // Затемнение лимбального ободка и концентрических бороздок
+                const darkFactor = 1.0 - limbusMask * 0.78 - (1.0 - furrows) * 0.14 * tIris;
+                ir *= darkFactor * envLight;
+                ig *= darkFactor * envLight;
+                ib *= darkFactor * envLight;
+
+                // Если край радужки чуть перекрывается склерой (мягкий переход лимба)
+                const scleraBase = 215 * envLight;
+                r = ir * edgeAlpha + scleraBase * (1 - edgeAlpha);
+                g = ig * edgeAlpha + (scleraBase * 0.96) * (1 - edgeAlpha);
+                b = ib * edgeAlpha + (scleraBase * 0.95) * (1 - edgeAlpha);
+
+                // Плотность символов для радужки: средние символы ((, ), /, !, “, ’) + темные на лимбе
+                luminance = 0.42 + (1.0 - fiberIntensity) * 0.26 + limbusMask * 0.25 + (1.0 - envLight) * 0.15;
+              }
+
+            } else {
+              // ---------------------------------------------------------------
+              // СКЛЕРА (БЕЛОК ГЛАЗА) И КАПИЛЛЯРНАЯ СЕТКА
+              // ---------------------------------------------------------------
+              // Базовый оттенок склеры с сферическим затенением
+              let sr = 232 * envLight;
+              let sg = 228 * envLight;
+              let sb = 226 * envLight;
+
+              // Краснота усиливается к внутреннему (nx < 0) и внешнему (nx > 0) уголкам глаза
+              const cornerProximity = Math.pow(Math.abs(nx), 1.85);
+              const edgeProximity = Math.max(0, 1.0 - Math.min(distFromUpper, distFromLower) / 0.14);
+              const vascularZone = Math.min(1.0, cornerProximity * 1.15 + edgeProximity * 0.35 + caruncleFactor * 0.9);
+
+              // Генерация тонкой извилистой капиллярной сетки (domain-warped ridges)
+              const warpX = fbm(nx * 6.5, ny * 6.5, 2) * 0.45;
+              const warpY = fbm(nx * 6.5 + 11.3, ny * 6.5 + 4.7, 2) * 0.45;
+
+              const veinField1 = Math.abs(fbm((nx + warpX) * 11.0, (ny + warpY) * 14.0, 3) - 0.5);
+              const veinField2 = Math.abs(fbm((nx - warpY) * 21.0 + 3.1, (ny + warpX) * 24.0, 2) - 0.5);
+
+              // Тонкие нити сосудов (чем ближе к 0, тем ярче сосуд)
+              const vein1 = Math.max(0, 1.0 - veinField1 * 28.0);
+              const vein2 = Math.max(0, 1.0 - veinField2 * 36.0) * 0.65;
+              const capillary = Math.min(1.0, (vein1 + vein2) * vascularZone * 1.45);
+
+              // Цвет капилляров пульсирует в такт сердцебиению (от #5a0000 до #d11a2a)
+              const pulseBoost = 0.78 + pulse * 0.35;
+              const veinR = (115 + 94 * pulseBoost) * envLight;
+              const veinG = (8 + 18 * pulseBoost) * envLight;
+              const veinB = (16 + 26 * pulseBoost) * envLight;
+
+              // Фоновое покраснение уголков склеры и слезного мясца
+              const flush = vascularZone * (0.24 + pulse * 0.06);
+              sr = sr * (1 - flush) + (175 * envLight) * flush;
+              sg = sg * (1 - flush) + (55 * envLight) * flush;
+              sb = sb * (1 - flush) + (60 * envLight) * flush;
+
+              // Наложение самих капилляров
+              if (capillary > 0.05) {
+                sr = sr * (1 - capillary) + veinR * capillary;
+                sg = sg * (1 - capillary) + veinG * capillary;
+                sb = sb * (1 - capillary) + veinB * capillary;
+              }
+
+              r = sr;
+              g = sg;
+              b = sb;
+
+              // Легкие символы (., ,, -) для светлой склеры, средние для сосудов и теней
+              luminance = 0.05 + (1.0 - envLight) * 0.38 + capillary * 0.36 + caruncleFactor * 0.25;
+            }
+
+            // -----------------------------------------------------------------
+            // СВЕТОВОЙ БЛИК НА ВЛАЖНОЙ РОГОВИЦЕ (CATCHLIGHT)
+            // -----------------------------------------------------------------
+            // Главный резкий блик (окно/источник света)
+            const dCatch = Math.hypot((nx - catchlightX) * 1.15, (ny - catchlightY) * 0.95);
+            // Вторичный мягкий блик на слезной пленке
+            const dSub = Math.hypot(nx - subReflectX, ny - subReflectY);
+
+            if (dCatch < 0.058) {
+              const gl = 1.0 - dCatch / 0.058;
+              const boost = Math.pow(gl, 0.5);
+              r = r * (1 - boost) + 255 * boost;
+              g = g * (1 - boost) + 255 * boost;
+              b = b * (1 - boost) + 255 * boost;
+              // Разреженные легкие символы ('.' или ',') для яркого блика
+              luminance = Math.max(0.0, luminance * (1 - boost) + 0.02 * boost);
+            } else if (dSub < 0.032) {
+              const gl = (1.0 - dSub / 0.032) * 0.55;
+              r = r * (1 - gl) + 240 * gl;
+              g = g * (1 - gl) + 248 * gl;
+              b = b * (1 - gl) + 255 * gl;
+              luminance = Math.max(0.02, luminance * (1 - gl));
+            }
+
+          } else {
+            // =================================================================
+            // 2. ВЕКИ, КОЖНЫЕ СКЛАДКИ И РЕСНИЦЫ
+            // =================================================================
+            const inHorizRange = Math.abs(nx) <= 1.06;
+            if (!inHorizRange) continue;
+
+            // Расстояние до линии верхнего или нижнего века
+            const distUp = upper - ny;   // > 0 выше верхнего века
+            const distDown = ny - lower; // > 0 ниже нижнего века
+
+            // Контурная линия ресничного края (толстая темная подводка/линия роста ресниц)
+            if (distUp >= 0 && distUp < 0.045 && Math.abs(nx) <= 1.01) {
+              const edgeT = 1.0 - distUp / 0.045;
+              r = 45 + 35 * (1 - edgeT);
+              g = 32 + 25 * (1 - edgeT);
+              b = 30 + 22 * (1 - edgeT);
+              luminance = 0.85 + edgeT * 0.14; // @, &, ?
+            } else if (distDown >= 0 && distDown < 0.032 && Math.abs(nx) <= 0.98) {
+              const edgeT = 1.0 - distDown / 0.032;
+              r = 68 + 30 * (1 - edgeT);
+              g = 52 + 22 * (1 - edgeT);
+              b = 48 + 20 * (1 - edgeT);
+              luminance = 0.65 + edgeT * 0.22;
+            }
+            // Складка верхнего века (супраорбитальная борозда)
+            else if (distUp > 0.08 && distUp < 0.24 && Math.abs(nx) < 0.94) {
+              const creaseCenter = 0.155 - Math.abs(nx) * 0.04;
+              const creaseDist = Math.abs(distUp - creaseCenter);
+              if (creaseDist < 0.035) {
+                const cAlpha = (1.0 - creaseDist / 0.035) * (1.0 - Math.pow(Math.abs(nx) / 0.94, 2));
+                r = 58 * cAlpha;
+                g = 42 * cAlpha;
+                b = 38 * cAlpha;
+                luminance = 0.22 + cAlpha * 0.42;
+              }
+            }
+            // Легкая тень мешка/складки под нижним веком
+            else if (distDown > 0.07 && distDown < 0.18 && Math.abs(nx) < 0.86) {
+              const lowerCrease = Math.abs(distDown - 0.12);
+              if (lowerCrease < 0.03) {
+                const cAlpha = (1.0 - lowerCrease / 0.03) * (1.0 - Math.pow(Math.abs(nx) / 0.86, 2)) * 0.65;
+                r = 52 * cAlpha;
+                g = 38 * cAlpha;
+                b = 36 * cAlpha;
+                luminance = 0.15 + cAlpha * 0.28;
+              }
+            }
+
+            // Процедурные верхние ресницы (из /, ), (, ;, :)
+            if (distUp > 0.01 && distUp < 0.23 && Math.abs(nx) < 0.96) {
+              // Ресницы расходятся веером от центра к вискам
+              const lashAngle = nx * 1.15;
+              const lashCurve = nx - Math.pow(distUp, 1.35) * lashAngle * 1.4;
+              const lashFreq = Math.sin(lashCurve * 95.0 + hash2(Math.floor(lashCurve * 15), 1) * 2.0);
+
+              if (lashFreq > 0.84) {
+                const fade = 1.0 - distUp / 0.23;
+                const intensity = ((lashFreq - 0.84) / 0.16) * fade;
+                if (intensity > 0.18) {
+                  r = 42 + 40 * intensity;
+                  g = 34 + 32 * intensity;
+                  b = 34 + 32 * intensity;
+                  luminance = Math.max(luminance, 0.45 + intensity * 0.45);
+                  // Выбираем характерный наклонный символ для ресниц
+                  if (nx < -0.15) customChar = '(';
+                  else if (nx > 0.15) customChar = '/';
+                  else customChar = ')';
+                }
+              }
+            }
+
+            // Короткие нижние ресницы
+            if (distDown > 0.01 && distDown < 0.11 && Math.abs(nx) < 0.88) {
+              const lashCurve = nx + Math.pow(distDown, 1.2) * nx * 0.8;
+              const lashFreq = Math.sin(lashCurve * 82.0);
+              if (lashFreq > 0.88) {
+                const fade = (1.0 - distDown / 0.11) * 0.75;
+                r = 55 * fade + 15;
+                g = 42 * fade + 12;
+                b = 40 * fade + 12;
+                luminance = Math.max(luminance, 0.32 + fade * 0.35);
+                customChar = nx < 0 ? ')' : '(';
+              }
+            }
+          }
+
+          // Если ячейка осталась пустой (пробел) — пропускаем отрисовку ради высокой производительности
+          if (luminance <= 0.01 && r < 10 && g < 10 && b < 10) {
+            continue;
+          }
+
+          // Выбор символа строго из заданного набора
+          let ch = customChar;
+          if (!ch) {
+            const clampedLum = Math.max(0, Math.min(0.999, luminance));
+            const idx = Math.floor(clampedLum * RAMP_LEN);
+            ch = CHAR_RAMP[idx];
+          }
+
+          ctx.fillStyle = `rgb(${r | 0}, ${g | 0}, ${b | 0})`;
+          ctx.fillText(ch, px, py);
+        }
+      }
+
+      requestAnimationFrame(render);
+    }
+
+    // Инициализация и запуск
+    resize();
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
